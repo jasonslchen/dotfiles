@@ -1,0 +1,90 @@
+#!/bin/zsh -f
+# Copy Copilot agent and skill profiles from a committed revision of a trusted
+# local repository into the personal Copilot profile.
+#
+# Usage: install-copilot-profiles <source-repo> [ref]
+#
+# Installs .github/agents/*.agent.md into $COPILOT_HOME/agents and
+# .github/skills/<name>/ (each containing SKILL.md) into $COPILOT_HOME/skills.
+# COPILOT_HOME defaults to ~/.copilot; ref defaults to HEAD.
+#
+# Files are copied, not linked, so they keep working after the source is
+# removed. Identical existing profiles are left alone. Any other existing
+# target, including a symlink, is a collision: nothing is written and the
+# script exits non-zero.
+
+setopt err_exit no_unset pipe_fail
+
+fail() {
+    print -u2 -- "install-copilot-profiles: $*"
+    exit 1
+}
+
+(( # >= 1 && # <= 2 )) || fail 'usage: install-copilot-profiles <source-repo> [ref]'
+source_repo="$1"
+ref="${2:-HEAD}"
+dest_root="${COPILOT_HOME:-$HOME/.copilot}"
+
+[[ -d "$source_repo" ]] || fail "source repository not found: $source_repo"
+commit=$(git -C "$source_repo" rev-parse --verify --quiet "$ref^{commit}") ||
+    fail "ref is not a commit in $source_repo: $ref"
+
+staging=$(mktemp -d "${TMPDIR:-/tmp}/copilot-profiles.XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+
+# Read the tree at the requested commit, not the working tree.
+tree_entries=$(git -C "$source_repo" ls-tree -r --full-tree "$commit" -- \
+    .github/agents .github/skills) || fail "cannot read tree at $commit"
+[[ -n "$tree_entries" ]] || fail "no .github/agents or .github/skills at $commit"
+if print -r -- "$tree_entries" | grep -q '^120000 '; then
+    fail "symlinks are not supported in source profiles at $commit"
+fi
+
+git -C "$source_repo" archive --format=tar "$commit" -- \
+    ${(f)"$(print -r -- "$tree_entries" | cut -f2 | cut -d/ -f1-3 | sort -u)"} |
+    tar -x -C "$staging" || fail "cannot extract profiles at $commit"
+
+typeset -a items
+for f in "$staging"/.github/agents/*.agent.md(N.); do
+    items+=("agents/${f:t}")
+done
+for d in "$staging"/.github/skills/*(N/); do
+    if [[ -f "$d/SKILL.md" ]]; then
+        items+=("skills/${d:t}")
+    fi
+done
+(( ${#items} )) || fail "no agent or skill profiles found at $commit"
+
+# Check every target before writing anything.
+typeset -a to_copy conflicts
+for item in $items; do
+    src="$staging/.github/$item"
+    dst="$dest_root/$item"
+    if [[ -L "$dst" ]]; then
+        conflicts+=("$dst (symlink)")
+    elif [[ ! -e "$dst" ]]; then
+        to_copy+=("$item")
+    elif [[ -d "$src" && -d "$dst" || -f "$src" && -f "$dst" ]] &&
+        diff -rq "$src" "$dst" >/dev/null 2>&1; then
+        echo "  up to date $item"
+    else
+        conflicts+=("$dst (differs)")
+    fi
+done
+if (( ${#conflicts} )); then
+    print -u2 -- 'install-copilot-profiles: collisions found; nothing installed:'
+    print -u2 -l -- "  "${^conflicts}
+    exit 1
+fi
+
+for item in $to_copy; do
+    dst="$dest_root/$item"
+    mkdir -p "${dst:h}"
+    cp -R "$staging/.github/$item" "$dst.tmp.$$" &&
+        mv "$dst.tmp.$$" "$dst" || {
+        rm -rf -- "$dst.tmp.$$"
+        fail "failed to install $item"
+    }
+    echo "  added $item"
+done
+echo "Installed Copilot profiles from $commit into $dest_root"
